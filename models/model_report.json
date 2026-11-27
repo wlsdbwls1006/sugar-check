@@ -1,0 +1,41 @@
+{
+  "n_rows": 47295,
+  "n_train": 37836,
+  "n_test": 9459,
+  "comparison": [
+    {
+      "model": "Ridge (선형 회귀, 기준선)",
+      "cv_r2_mean": 0.6834,
+      "cv_r2_std": 0.0036,
+      "sec": 7.8644
+    },
+    {
+      "model": "RandomForest",
+      "cv_r2_mean": 0.7609,
+      "cv_r2_std": 0.0065,
+      "sec": 79.5063
+    },
+    {
+      "model": "HistGradientBoosting",
+      "cv_r2_mean": 0.8039,
+      "cv_r2_std": 0.0049,
+      "sec": 43.7951
+    },
+    {
+      "model": "HistGradientBoosting + log(y)",
+      "cv_r2_mean": 0.74,
+      "cv_r2_std": 0.0102,
+      "sec": 58.6201
+    }
+  ],
+  "best_params": {
+    "reg__min_samples_leaf": 20,
+    "reg__max_leaf_nodes": 63,
+    "reg__max_iter": 800,
+    "reg__learning_rate": 0.03,
+    "reg__l2_regularization": 1.0
+  },
+  "tuned_cv_r2": 0.8099,
+  "test_r2": 0.807,
+  "test_mae": 3.589
+}
