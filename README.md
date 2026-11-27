@@ -33,4 +33,4 @@ python app.py       # 앱 실행
 - 식품의약품안전처, 전국통합식품영양성분정보(가공식품)표준데이터, 공공데이터포털(data.go.kr)
 - WHO, Guideline: Sugars intake for adults and children (2015)
 - 레시피는 일반적인 조리법을 바탕으로 구성한 예시이며 의학적 조언이 아닙니다.
-- 개발에는 AI 코딩 도구(GitHub Copilot, Claude)를 활용했습니다.
+- 개발에는 AI 코딩 도구(GitHub Copilot)를 활용했습니다.
