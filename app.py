@@ -6,9 +6,10 @@ model.py 가 만들어 둔 모델 파일(models/sugar_model.joblib)을 불러와
 세부 기능
   1. 당류 예측            : 영양성분을 입력하면 저장된 모델로 당류(g)를 예측
   2. WHO 기준 대비 계산   : 예측한 당류가 하루 권고 상한의 몇 %인지 계산
-  3. 대안 제품 + 레시피   (다음 커밋)
+  3. 대안 제품 + 레시피   : 당류가 낮은 비슷한 제품과 비슷한 맛의 저당 레시피 추천
 """
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from features import INPUT_COLUMNS  # joblib 모델을 불러올 때 features.py
 MODEL_PATH = Path("models/sugar_model.joblib")
 META_PATH = Path("models/meta.json")
 REPORT_PATH = Path("models/model_report.json")
+CATALOG_PATH = Path("data/processed_food.csv")
+RECIPE_PATH = Path("recipes.json")
 
 # WHO 권고: 유리당(free sugars) 섭취를 하루 총 에너지의 10% 미만(강한 권고),
 # 가능하면 5% 미만(조건부 권고)으로 줄일 것. 당류 1g = 4kcal 로 계산한다.
@@ -203,6 +206,125 @@ def feature_who_check(session: dict):
     print("   계산하므로 참고용으로만 활용해 주세요.")
 
 
+# ---------------------------------------------------------------------
+# 기능 3: 당류 낮은 대안 제품 + 비슷한 맛의 저당 레시피
+# ---------------------------------------------------------------------
+TASTES = ["상큼", "달콤", "고소", "크리미", "매콤", "짭짤"]
+
+# 앞에 있는 맛일수록 우선한다. 제품 이름에 단어가 들어 있으면 그 맛으로 본다.
+TASTE_KEYWORDS = [
+    ("상큼", ["레몬", "라임", "유자", "오렌지", "귤", "자몽", "청포도", "베리", "딸기",
+             "사과", "키위", "매실", "석류", "에이드", "탄산", "토마토"]),
+    ("매콤", ["매운", "불닭", "고추", "마라", "칠리", "떡볶이", "김치", "청양", "양념"]),
+    ("고소", ["땅콩", "견과", "아몬드", "호두", "참깨", "누룽지", "옥수수", "곡물", "현미", "두유", "콩"]),
+    ("크리미", ["치즈", "크림", "우유", "라떼", "밀크", "푸딩", "아이스크림", "버터", "요거트", "요구르트", "마요"]),
+    ("달콤", ["초코", "초콜릿", "카라멜", "캐러멜", "꿀", "케이크", "쿠키", "젤리", "캔디",
+             "사탕", "마시멜로", "시럽", "바닐라", "파이", "도넛", "와플"]),
+    ("짭짤", ["치킨", "햄", "소시지", "감자", "칩", "스낵", "오징어", "육포", "새우",
+             "과자", "크래커", "라면", "소스", "김"]),
+]
+# 이름에서 맛을 못 찾았을 때, 단 음식 계열이면 '달콤', 아니면 '짭짤'로 본다
+SWEET_GROUPS = {"과자류·빵류 또는 떡류", "빙과류", "코코아가공품류 또는 초콜릿류",
+                "음료류", "잼류", "당류", "벌꿀 및 화분가공 식품류"}
+
+_catalog = None  # 제품 데이터는 처음 필요할 때 한 번만 읽는다
+
+
+def detect_taste(name: str, group: str) -> str:
+    """제품 이름의 단어로 맛 느낌을 규칙 기반으로 추정한다. 단어가 없으면 분류로 정한다."""
+    for taste, words in TASTE_KEYWORDS:
+        if any(word in name for word in words):
+            return taste
+    return "달콤" if group in SWEET_GROUPS else "짭짤"
+
+
+def load_catalog() -> pd.DataFrame:
+    """대안 제품을 찾을 제품 목록(식약처 가공식품 데이터)을 읽는다."""
+    global _catalog
+    if _catalog is None:
+        cols = ["식품명", "제조사명", "영양성분함량기준량", "식품대분류명",
+                "대표식품명", "에너지(kcal)", "당류(g)"]
+        df = pd.read_csv(CATALOG_PATH, encoding="cp949", usecols=cols, low_memory=False)
+        df = df[df["영양성분함량기준량"].isin(["100g", "100ml"])]
+        df = df.dropna(subset=["식품명", "에너지(kcal)", "당류(g)"])
+        df = df[df["에너지(kcal)"] > 0]
+        df["제조사명"] = df["제조사명"].fillna("")
+        _catalog = df.drop_duplicates(subset=["식품명", "에너지(kcal)", "당류(g)"]).reset_index(drop=True)
+    return _catalog
+
+
+def find_alternatives(catalog: pd.DataFrame, product: dict, sugar: float,
+                      taste: str, n: int = 3) -> pd.DataFrame:
+    """같은 종류이면서 열량이 비슷하고 당류가 40% 이상 낮은 제품을, 같은 맛 느낌 우선으로 찾는다."""
+    pool = catalog[(catalog["영양성분함량기준량"] == product["영양성분함량기준량"])
+                   & (catalog["식품대분류명"] == product["식품대분류명"])]
+    kind = product["대표식품명"]
+    if kind != "모름" and (pool["대표식품명"] == kind).sum() >= 10:
+        pool = pool[pool["대표식품명"] == kind]          # 같은 종류가 충분하면 그 안에서만 찾는다
+
+    energy = product["에너지(kcal)"]
+    pool = pool[pool["에너지(kcal)"].between(energy * 0.5, energy * 1.5)]
+    # 당류 0 g 은 '표시 누락'일 수 있어(데이터의 약 16%) 추천에서 제외하고, 40% 이상 낮은 제품만 남긴다
+    pool = pool[(pool["당류(g)"] > 0) & (pool["당류(g)"] <= sugar * 0.6)]
+    pool = pool[pool["식품명"].str.strip() != product["식품명"].strip()]
+    if pool.empty:
+        return pool
+
+    pool = pool.copy()
+    pool["맛"] = [detect_taste(n_, g_) for n_, g_ in zip(pool["식품명"], pool["식품대분류명"])]
+    pool["같은맛"] = pool["맛"] == taste
+    pool["열량차"] = (pool["에너지(kcal)"] - energy).abs() / max(energy, 1)
+    # 같은 맛 느낌을 먼저, 그다음 열량이 비슷한 순(= 비슷한 제품), 같으면 당류가 낮은 순
+    pool = pool.sort_values(["같은맛", "열량차", "당류(g)"], ascending=[False, True, True])
+    return pool.drop_duplicates("식품명").head(n)
+
+
+def confirm_taste(detected: str) -> str:
+    print(f"\n이 제품의 맛 느낌을 '{detected}'(으)로 추정했어요.")
+    for i, taste in enumerate(TASTES, start=1):
+        print(f"  {i}. {taste}")
+    text = input("다른 맛으로 바꾸려면 번호 입력 (그대로면 엔터): ").strip()
+    if text.isdigit() and 1 <= int(text) <= len(TASTES):
+        return TASTES[int(text) - 1]
+    return detected
+
+
+def print_recipe(recipe: dict):
+    print(f"\n  ■ {recipe['name']}")
+    print(f"    {recipe['why']}")
+    print("    재료: " + ", ".join(recipe["ingredients"]))
+    for i, step in enumerate(recipe["steps"], start=1):
+        print(f"    {i}) {step}")
+
+
+def feature_recommend(session: dict):
+    print("\n=== 기능 3. 당류 낮은 대안 제품 + 비슷한 맛 레시피 ===")
+    if session["product"] is None:
+        print("먼저 기능 1 로 제품의 당류를 예측해 주세요.")
+        return
+    product, sugar = session["product"], session["sugar"]
+    unit = product["영양성분함량기준량"]
+
+    taste = detect_taste(product["식품명"], product["식품대분류명"])
+    taste = confirm_taste(taste)
+
+    print(f"\n[대안 제품] '{product['식품명']}' (예상 당류 {sugar:.1f} g / {unit}) 보다 당류가 낮은 비슷한 제품")
+    alts = find_alternatives(load_catalog(), product, sugar, taste)
+    if alts.empty:
+        print("  조건에 맞는 대안 제품을 찾지 못했어요. (이미 당류가 낮은 편일 수 있어요)")
+    else:
+        for _, row in alts.iterrows():
+            cut = (sugar - row["당류(g)"]) / sugar * 100 if sugar > 0 else 0
+            maker = f" ({row['제조사명']})" if row["제조사명"] else ""
+            print(f"  · {row['식품명']}{maker}")
+            print(f"      당류 {row['당류(g)']:.1f} g / {unit}  (약 {cut:.0f}% 낮음), 에너지 {row['에너지(kcal)']:.0f} kcal")
+        print("  ※ 대안 제품의 당류는 식약처 데이터의 표시값이에요. 구매 전 라벨을 확인해 주세요.")
+
+    recipes = json.loads(RECIPE_PATH.read_text(encoding="utf-8"))
+    print(f"\n[{taste}한 맛을 즐기는 저당 레시피]")
+    for recipe in random.sample(recipes[taste], k=min(2, len(recipes[taste]))):
+        print_recipe(recipe)
+    print("\n ※ 레시피는 일반적인 조리법을 바탕으로 한 예시이며, 건강 상태에 따른 식단은 전문가와 상의하세요.")
 
 
 # ---------------------------------------------------------------------
@@ -215,12 +337,14 @@ def main():
     print("  가공식품 당류 체크 서비스")
     print("=" * 44)
     while True:
-        print("\n[메뉴]  1. 당류 예측   2. WHO 기준 계산   0. 종료")
+        print("\n[메뉴]  1. 당류 예측   2. WHO 기준 계산   3. 대안·레시피   0. 종료")
         choice = input("선택: ").strip()
         if choice == "1":
             session["product"], session["sugar"] = feature_predict_sugar(model, meta, report)
         elif choice == "2":
             feature_who_check(session)
+        elif choice == "3":
+            feature_recommend(session)
         elif choice == "0":
             print("이용해 주셔서 감사합니다.")
             break
