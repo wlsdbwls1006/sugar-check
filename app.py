@@ -5,7 +5,7 @@ model.py 가 만들어 둔 모델 파일(models/sugar_model.joblib)을 불러와
 
 세부 기능
   1. 당류 예측            : 영양성분을 입력하면 저장된 모델로 당류(g)를 예측
-  2. WHO 기준 대비 계산   (다음 커밋)
+  2. WHO 기준 대비 계산   : 예측한 당류가 하루 권고 상한의 몇 %인지 계산
   3. 대안 제품 + 레시피   (다음 커밋)
 """
 import json
@@ -21,6 +21,14 @@ from features import INPUT_COLUMNS  # joblib 모델을 불러올 때 features.py
 MODEL_PATH = Path("models/sugar_model.joblib")
 META_PATH = Path("models/meta.json")
 REPORT_PATH = Path("models/model_report.json")
+
+# WHO 권고: 유리당(free sugars) 섭취를 하루 총 에너지의 10% 미만(강한 권고),
+# 가능하면 5% 미만(조건부 권고)으로 줄일 것. 당류 1g = 4kcal 로 계산한다.
+WHO_STRONG_PCT = 10
+WHO_CONDITIONAL_PCT = 5
+KCAL_PER_G_SUGAR = 4
+DEFAULT_DAILY_KCAL = 2000
+GRAMS_PER_TEASPOON = 4
 
 
 # ---------------------------------------------------------------------
@@ -133,6 +141,67 @@ def feature_predict_sugar(model, meta: dict, report: dict):
     return product, sugar
 
 
+# ---------------------------------------------------------------------
+# 기능 2: WHO 하루 당류 기준 대비 계산
+# ---------------------------------------------------------------------
+def calc_who_intake(sugar_per_100: float, amount: float, daily_kcal: float,
+                    eaten_today_g: float = 0.0) -> dict:
+    """먹은 양에 들어 있는 당류가 WHO 하루 권고 상한의 몇 %인지 계산한다."""
+    intake = sugar_per_100 * amount / 100                       # 이번에 먹는 당류(g)
+    total = intake + eaten_today_g                              # 오늘 이미 먹은 당류 포함
+    limit10 = daily_kcal * WHO_STRONG_PCT / 100 / KCAL_PER_G_SUGAR       # 10% 상한(g)
+    limit5 = daily_kcal * WHO_CONDITIONAL_PCT / 100 / KCAL_PER_G_SUGAR   # 5% 상한(g)
+    return {
+        "intake_g": intake, "total_g": total,
+        "limit10_g": limit10, "limit5_g": limit5,
+        "pct10": total / limit10 * 100, "pct5": total / limit5 * 100,
+        "teaspoons": intake / GRAMS_PER_TEASPOON,
+    }
+
+
+def judge_who(result: dict) -> str:
+    if result["total_g"] <= result["limit5_g"]:
+        return "양호: 하루 5% 권고 이내입니다."
+    if result["total_g"] <= result["limit10_g"]:
+        return "주의: 5% 권고는 넘었지만 10% 상한 이내입니다."
+    return "초과: 하루 10% 상한을 넘었습니다. 오늘 남은 식사의 당류를 줄여 보세요."
+
+
+def percent_bar(pct: float, width: int = 20) -> str:
+    filled = min(int(pct / 100 * width), width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def feature_who_check(session: dict):
+    print("\n=== 기능 2. WHO 하루 당류 기준 대비 계산 ===")
+    if session["product"] is None:
+        print("먼저 기능 1 로 제품의 당류를 예측해 주세요.")
+        return
+    product, sugar = session["product"], session["sugar"]
+    unit = amount_unit(product)
+    print(f"대상 제품: {product['식품명']}  (예상 당류 {sugar:.1f} g / {product['영양성분함량기준량']})")
+
+    amount = ask_number(f"이번에 먹을(마실) 양 ({unit})")
+    daily_kcal = ask_number(f"하루 총 섭취 열량(kcal), 기본 {DEFAULT_DAILY_KCAL}", optional=True)
+    daily_kcal = daily_kcal if daily_kcal else DEFAULT_DAILY_KCAL
+    eaten = ask_number("오늘 이미 먹은 당류(g)", optional=True) or 0.0
+
+    r = calc_who_intake(sugar, amount, daily_kcal, eaten)
+    print("\n" + "-" * 52)
+    print(f" 이번 섭취 당류: 약 {r['intake_g']:.1f} g (설탕 약 {r['teaspoons']:.1f} 티스푼)")
+    if eaten:
+        print(f" 오늘 누적 당류: 약 {r['total_g']:.1f} g")
+    print(f" 하루 {daily_kcal:.0f} kcal 기준")
+    print(f"  · 10% 상한 {r['limit10_g']:.0f} g  [{percent_bar(r['pct10'])}] {r['pct10']:.0f}%")
+    print(f"  · 5% 권고  {r['limit5_g']:.0f} g  [{percent_bar(r['pct5'])}] {r['pct5']:.0f}%")
+    print(f" 판정: {judge_who(r)}")
+    remain = r["limit10_g"] - r["total_g"]
+    if remain > 0:
+        print(f" 10% 상한까지 남은 양: {remain:.1f} g")
+    print("-" * 52)
+    print(" ※ WHO 권고는 '유리당(첨가당 등)' 기준입니다. 이 앱은 제품의 전체 당류로")
+    print("   계산하므로 참고용으로만 활용해 주세요.")
+
 
 
 
@@ -146,10 +215,12 @@ def main():
     print("  가공식품 당류 체크 서비스")
     print("=" * 44)
     while True:
-        print("\n[메뉴]  1. 당류 예측   0. 종료")
+        print("\n[메뉴]  1. 당류 예측   2. WHO 기준 계산   0. 종료")
         choice = input("선택: ").strip()
         if choice == "1":
             session["product"], session["sugar"] = feature_predict_sugar(model, meta, report)
+        elif choice == "2":
+            feature_who_check(session)
         elif choice == "0":
             print("이용해 주셔서 감사합니다.")
             break
